@@ -157,7 +157,7 @@ inside the native service. **Before exec**, the coordinator verifies the helper'
 peer PID, invocation, placement and kernel limits. The command runs only after
 durable entry acknowledgment.
 
-Each native helper frame exchange has a two-second deadline, capped by any
+Each host-capacity acquisition exchange has a two-second deadline, capped by any
 remaining resource-wait deadline. Stalled frame I/O checks cancellation every 50 ms; a late grant
 cannot authorize execution after cancellation or resource-wait expiry. The
 native helper retains signal handling through private entry and checks
