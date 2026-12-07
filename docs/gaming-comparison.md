@@ -85,10 +85,10 @@ readiness.
 
 In upstream **0.8.4**, `log_interval=0` calls the logger from the present path;
 nonzero values use a periodic logging thread. `frametime` is milliseconds;
-`elapsed` is nanoseconds since logging started. Per-present instrumentation,
-including row writes and flushes, can affect the measurement; it does not
-measure input-to-display latency. The summary CSV and on-screen FPS aren't raw
-frames.
+`elapsed` is nanoseconds since logging started. Per-present instrumentation
+(MangoHud 0.8.4 writes and flushes every logged row) can affect the measurement;
+it does not measure input-to-display latency. The summary CSV and on-screen FPS
+aren't raw frames.
 
 Validate the raw CSV offline (example window and stall threshold; choose yours
 during calibration):

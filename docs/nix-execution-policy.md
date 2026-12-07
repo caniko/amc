@@ -20,8 +20,9 @@ amc.lib.executionArgs {
 ```
 
 Build the command in this order: AMC executable, returned argv, `--`, payload
-argv. When generating a shell command in Nix, use `lib.escapeShellArgs` rather
-than joining unquoted values.
+argv. All callers must preserve argument boundaries and quote each argument
+when rendering a shell command (in Nix, use `lib.escapeShellArgs` rather than
+joining unquoted values).
 `admission = false` selects `amc exec` with the supplied hard limits; `true`
 selects `amc admission exec --contract worker`, where the coordinator's named
 contract owns the memory/swap policy. Both modes have a finite runtime. If the
