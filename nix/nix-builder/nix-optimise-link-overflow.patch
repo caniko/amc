@@ -1,0 +1,608 @@
+From: Canix store maintenance integration
+Subject: [PATCH] Roll over saturated store optimisation hard links
+
+Reuse the legacy anchor until it reaches the filesystem link ceiling.
+Use numbered anchors for additional files with the same NAR hash.
+Verification understands both names and GC reaps either by link count.
+
+diff --git a/src/libstore/include/nix/store/local-store.hh b/src/libstore/include/nix/store/local-store.hh
+--- a/src/libstore/include/nix/store/local-store.hh
++++ b/src/libstore/include/nix/store/local-store.hh
+@@ -10,7 +10,9 @@
+
+ #include <chrono>
+ #include <future>
++#include <optional>
+ #include <string>
++#include <string_view>
+ #include <boost/unordered/unordered_flat_set.hpp>
+
+ namespace nix {
+@@ -25,6 +27,29 @@
+  */
+ const int nixSchemaVersion = 10;
+
++inline constexpr unsigned maxOptimiseLinkGenerations = 1024;
++
++/* Bare names are legacy anchors; an overflow suffix is a positive decimal
++   generation strictly below maxOptimiseLinkGenerations, without leading zeros. */
++inline std::optional<std::string_view> parseOptimiseLinkHash(std::string_view name)
++{
++    auto dot = name.find('.');
++    if (dot == name.npos)
++        return name;
++    auto suffix = name.substr(dot + 1);
++    if (dot == 0 || suffix.empty() || suffix.front() == '0')
++        return std::nullopt;
++    unsigned generation = 0;
++    for (char c : suffix) {
++        if (c < '0' || c > '9')
++            return std::nullopt;
++        generation = generation * 10 + static_cast<unsigned>(c - '0');
++        if (generation >= maxOptimiseLinkGenerations)
++            return std::nullopt;
++    }
++    return name.substr(0, dot);
++}
++
+ struct OptimiseStats
+ {
+     unsigned long filesLinked = 0;
+diff --git a/src/libstore/local-store.cc b/src/libstore/local-store.cc
+--- a/src/libstore/local-store.cc
++++ b/src/libstore/local-store.cc
+@@ -1342,21 +1342,25 @@
+
+         for (auto & link : DirectoryIterator{linksDir}) {
+             checkInterrupt();
+-            auto name = link.path().filename();
+-            printMsg(lvlTalkative, "checking contents of %s", PathFmt(name));
+-            std::string hash =
+-                hashPath(makeFSSourceAccessor(link.path()), FileIngestionMethod::NixArchive, HashAlgorithm::SHA256)
+-                    .first.to_string(HashFormat::Nix32, false);
+-            if (hash != name.string()) {
+-                printError(
+-                    "link %s was modified! expected hash %s, got '%s'", PathFmt(link.path()), name.string(), hash);
+-                if (repair) {
+-                    std::filesystem::remove(link.path());
+-                    printInfo("removed link %s", PathFmt(link.path()));
+-                } else {
+-                    errors = true;
+-                }
++            auto name = link.path().filename().string();
++            printMsg(lvlTalkative, "checking contents of %s", name);
++            auto expectedHash = parseOptimiseLinkHash(name);
++            if (expectedHash) {
++                auto hash =
++                    hashPath(makeFSSourceAccessor(link.path()), FileIngestionMethod::NixArchive, HashAlgorithm::SHA256)
++                        .first.to_string(HashFormat::Nix32, false);
++                if (hash == *expectedHash)
++                    continue;
++                printError("link %s was modified! expected hash %s, got '%s'", PathFmt(link.path()), *expectedHash, hash);
++            } else {
++                printError("invalid optimisation link name %s", PathFmt(link.path()));
+             }
++            if (repair) {
++                std::filesystem::remove(link.path());
++                printInfo("removed link %s", PathFmt(link.path()));
++            } else {
++                errors = true;
++            }
+         }
+
+         printInfo("checking store hashes...");
+diff --git a/src/libstore/optimise-store.cc b/src/libstore/optimise-store.cc
+--- a/src/libstore/optimise-store.cc
++++ b/src/libstore/optimise-store.cc
+@@ -162,129 +162,119 @@
+             HashAlgorithm::SHA256)
+             .hash;
+     });
+-    debug("%s has hash '%s'", PathFmt(path), hash.to_string(HashFormat::Nix32, true));
++    const auto base = hash.to_string(HashFormat::Nix32, false);
++    debug("%s has SHA-256 hash '%s'", PathFmt(path), base);
+
+-    /* Check if this is a known hash. */
+-    std::filesystem::path linkPath = std::filesystem::path{linksDir} / hash.to_string(HashFormat::Nix32, false);
+-
+-    /* Maybe delete the link, if it has been corrupted. */
+-    if (std::filesystem::exists(std::filesystem::symlink_status(linkPath))) {
+-        auto stLink = lstat(linkPath);
+-        if (st.st_size != stLink.st_size || (repair && hash != ({
+-                                                           hashPath(
+-                                                               makeFSSourceAccessor(linkPath),
+-                                                               FileSerialisationMethod::NixArchive,
+-                                                               HashAlgorithm::SHA256)
+-                                                               .hash;
+-                                                       }))) {
+-            // XXX: Consider overwriting linkPath with our valid version.
+-            warn("removing corrupted link %s", PathFmt(linkPath));
+-            warn(
+-                "There may be more corrupted paths."
+-                "\nYou should run `nix-store --verify --check-contents --repair` to fix them all");
+-            std::filesystem::remove(linkPath);
+-        }
+-    }
+-
+-    if (!std::filesystem::exists(std::filesystem::symlink_status(linkPath))) {
+-        /* Nope, create a hard link in the links directory. */
+-        try {
+-            std::filesystem::create_hard_link(path, linkPath);
+-            inodeHash.insert(st.st_ino);
+-        } catch (std::filesystem::filesystem_error & e) {
+-            if (e.code() == std::errc::file_exists) {
+-                /* Fall through if another process created ‘linkPath’ before
+-                   we did. */
++    constexpr unsigned maxAnchorAttempts = 4;
++    for (unsigned generation = 0; generation < maxOptimiseLinkGenerations; ++generation) {
++        const auto linkPath = generation ? linksDir / (base + "." + std::to_string(generation)) : linksDir / base;
++        unsigned attempt = 0;
++        for (; attempt < maxAnchorAttempts; ++attempt) {
++            checkInterrupt();
++            auto stLink = maybeLstat(linkPath);
++            std::error_code ec;
++            if (!stLink) {
++                std::filesystem::create_hard_link(path, linkPath, ec);
++                if (!ec) {
++                    inodeHash.insert(st.st_ino);
++                    return;
++                }
++                if (ec == std::errc::file_exists)
++                    continue;
++                if (ec == std::errc::no_space_on_device) {
++                    /* On ext4, the directory index may be full. */
++                    printInfo("cannot link %s to '%s': %s", PathFmt(linkPath), PathFmt(path), ec.message());
++                    return;
++                }
++                if (ec == std::errc::too_many_links) {
++                    debug("%s cannot seed another anchor: source inode is saturated", PathFmt(path));
++                    return;
++                }
++                throw SystemError(ec, "creating hard link from %1% to %2%", PathFmt(path), PathFmt(linkPath));
+             }
+
+-            else if (e.code() == std::errc::no_space_on_device) {
+-                /* On ext4, that probably means the directory index is
+-                   full.  When that happens, it's fine to ignore it: we
+-                   just effectively disable deduplication of this
+-                   file.
+-                   */
+-                printInfo("cannot link %s to '%s': %s", PathFmt(linkPath), PathFmt(path), e.code().message());
++            if (st.st_ino == stLink->st_ino) {
++                debug("%1% is already linked to %2%", PathFmt(path), PathFmt(linkPath));
++                inodeHash.insert(st.st_ino);
+                 return;
+             }
+
+-            else
+-                throw SystemError(e.code(), "creating hard link from %1% to %2%", PathFmt(linkPath), PathFmt(path));
+-        }
+-    }
++            bool corrupted = st.st_size != stLink->st_size;
++            if (!corrupted && repair) {
++                try {
++                    corrupted = hash
++                        != hashPath(
++                               makeFSSourceAccessor(linkPath), FileSerialisationMethod::NixArchive, HashAlgorithm::SHA256)
++                               .hash;
++                } catch (FileNotFound &) {
++                    continue;
++                } catch (SystemError & e) {
++                    if (e.is(std::errc::no_such_file_or_directory))
++                        continue;
++                    throw;
++                }
++            }
++            if (corrupted) {
++                warn("removing corrupted link %s", PathFmt(linkPath));
++                warn(
++                    "There may be more corrupted paths."
++                    "\nYou should run `nix-store --verify --check-contents --repair` to fix them all");
++                std::filesystem::remove(linkPath);
++                continue;
++            }
+
+-    /* Yes!  We've seen a file with the same contents.  Replace the
+-       current file with a hard link to that file. */
+-    auto stLink = lstat(linkPath);
++            auto tempLink = makeTempPath(config->realStoreDir.get(), ".tmp-link");
++            std::filesystem::create_hard_link(linkPath, tempLink, ec);
++            if (ec == std::errc::no_such_file_or_directory)
++                continue; // GC may have unlinked the anchor since maybeLstat.
++            if (ec == std::errc::too_many_links) {
++                debug("%s is saturated; trying the next anchor", PathFmt(linkPath));
++                break;
++            }
++            if (ec)
++                throw SystemError(ec, "creating hard link from %1% to %2%", PathFmt(linkPath), PathFmt(tempLink));
++            AutoDelete cleanup(tempLink, false);
+
+-    if (st.st_ino == stLink.st_ino) {
+-        debug("%1% is already linked to %2%", PathFmt(path), PathFmt(linkPath));
+-        return;
+-    }
++            printMsg(lvlTalkative, "linking %1% to %2%", PathFmt(path), PathFmt(linkPath));
++            /* Don't change the permissions of the store itself. */
++            auto dirOfPath = path.parent_path();
++            bool mustToggle = dirOfPath != config->realStoreDir.get();
++            if (mustToggle)
++                makeWritable(dirOfPath);
++            MakeReadOnly makeReadOnly(mustToggle ? std::move(dirOfPath) : std::filesystem::path{});
+
+-    printMsg(lvlTalkative, "linking %1% to %2%", PathFmt(path), PathFmt(linkPath));
++            std::filesystem::rename(tempLink, path, ec);
++            if (ec == std::errc::no_such_file_or_directory && !maybeLstat(tempLink))
++                continue; // GC may have removed tempLink before rename.
++            if (ec == std::errc::too_many_links) {
++                debug("%s is saturated during rename; trying the next anchor", PathFmt(linkPath));
++                break;
++            }
++            if (ec)
++                throw SystemError(ec, "renaming %1% to %2%", PathFmt(tempLink), PathFmt(path));
+
+-    /* Make the containing directory writable, but only if it's not
+-       the store itself (we don't want or need to mess with its
+-       permissions). */
+-    const auto dirOfPath = path.parent_path();
+-    bool mustToggle = dirOfPath != config->realStoreDir.get();
+-    if (mustToggle)
+-        makeWritable(dirOfPath);
+-
+-    /* When we're done, make the directory read-only again and reset
+-       its timestamp back to 0. */
+-    MakeReadOnly makeReadOnly(mustToggle ? dirOfPath : std::filesystem::path{});
+-
+-    std::filesystem::path tempLink = makeTempPath(config->realStoreDir.get(), ".tmp-link");
+-
+-    try {
+-        std::filesystem::create_hard_link(linkPath, tempLink);
+-        inodeHash.insert(st.st_ino);
+-    } catch (std::filesystem::filesystem_error & e) {
+-        if (e.code() == std::errc::too_many_links) {
+-            /* Too many links to the same file (>= 32000 on most file
+-               systems).  This is likely to happen with empty files.
+-               Just shrug and ignore. */
+-            if (st.st_size)
+-                printInfo("%1% has maximum number of links", PathFmt(linkPath));
++            // The original inode was replaced, not anchored. It may still back other paths.
++            stats.filesLinked++;
++            stats.bytesFreed += st.st_size;
++            if (act)
++                act->result(
++                    resFileLinked,
++                    st.st_size
++#ifndef _WIN32
++                    ,
++                    st.st_blocks
++#endif
++                );
+             return;
+         }
+-        throw SystemError(e.code(), "creating hard link from %1% to %2%", PathFmt(linkPath), PathFmt(tempLink));
+-    }
+-
+-    /* Atomically replace the old file with the new hard link. */
+-    try {
+-        std::filesystem::rename(tempLink, path);
+-    } catch (std::filesystem::filesystem_error & e) {
+-        {
+-            std::error_code ec;
+-            remove(tempLink, ec); /* Clean up after ourselves. */
+-            if (ec)
+-                printError("unable to unlink %1%: %2%", PathFmt(tempLink), ec.message());
+-        }
+-        if (e.code() == std::errc::too_many_links) {
+-            /* Some filesystems generate too many links on the rename,
+-               rather than on the original link.  (Probably it
+-               temporarily increases the st_nlink field before
+-               decreasing it again.) */
+-            debug("%s has reached maximum number of links", PathFmt(linkPath));
++        if (attempt == maxAnchorAttempts) {
++            debug("%s kept changing during optimisation; leaving %s alone", PathFmt(linkPath), PathFmt(path));
+             return;
+         }
+-        throw SystemError(e.code(), "renaming %1% to %2%", PathFmt(tempLink), PathFmt(path));
+     }
+
+-    stats.filesLinked++;
+-    stats.bytesFreed += st.st_size;
+-
+-    if (act)
+-        act->result(
+-            resFileLinked,
+-            st.st_size
+-#ifndef _WIN32
+-            ,
+-            st.st_blocks
+-#endif
+-        );
++    if (st.st_size)
++        printInfo("all %d anchors for '%s' are full: maximum number of links reached", maxOptimiseLinkGenerations, base);
+ }
+
+ void LocalStore::optimiseStore(OptimiseStats & stats)
+diff --git a/src/libstore-tests/local-store.cc b/src/libstore-tests/local-store.cc
+--- a/src/libstore-tests/local-store.cc
++++ b/src/libstore-tests/local-store.cc
+@@ -38,4 +38,14 @@
+     EXPECT_EQ(config.getReference().to_string(), "local");
+ }
+
++TEST(LocalStore, parseOptimiseLinkHash)
++{
++    for (std::string_view name : {"hash", "hash.1", "hash.2", "hash.1023"})
++        EXPECT_EQ(parseOptimiseLinkHash(name), std::optional<std::string_view>{"hash"}) << name;
++    EXPECT_EQ(parseOptimiseLinkHash(""), std::optional<std::string_view>{""});
++    for (std::string_view name : {".1", "hash.", "hash.0", "hash.01", "hash.1.2", "hash.bad",
++                                  "hash.+1", "hash.-1", "hash.1 ", "hash.1024", "hash.1000000000"})
++        EXPECT_EQ(parseOptimiseLinkHash(name), std::nullopt) << name;
++}
++
+ } // namespace nix
+diff --git a/tests/functional/meson.build b/tests/functional/meson.build
+--- a/tests/functional/meson.build
++++ b/tests/functional/meson.build
+@@ -22,6 +22,18 @@
+ coreutils = find_program('ls', native : true)
+ dot = find_program('dot', native : true, required : false)
+
++link_overflow_tests = []
++link_overflow_deps = []
++if host_machine.system() == 'linux'
++  add_languages('c', native : false)
++  link_overflow_tests = ['optimise-link-overflow.sh']
++  link_overflow_deps = [shared_module(
++    'optimise-link-limit',
++    'optimise-link-limit.c',
++    dependencies : meson.get_compiler('c').find_library('dl'),
++  )]
++endif
++
+ nix_bin_dir = fs.parent(nix.full_path())
+
+ subdir('nix-meson-build-support/default-system-cpu')
+@@ -49,7 +61,7 @@
+ suites = [
+   {
+     'name' : 'main',
+-    'deps' : [],
++    'deps' : link_overflow_deps,
+     'tests' : [
+       'test-infra.sh',
+       'gc.sh',
+@@ -85,6 +97,7 @@
+       'simple.sh',
+       'referrers.sh',
+       'optimise-store.sh',
++    ] + link_overflow_tests + [
+       'substitute-with-invalid-ca.sh',
+       'signing.sh',
+       'hash-convert.sh',
+diff --git a/tests/functional/optimise-link-limit.c b/tests/functional/optimise-link-limit.c
+--- /dev/null
++++ b/tests/functional/optimise-link-limit.c
+@@ -0,0 +1,67 @@
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++static int link_error(int dir, const char * from, const char * to, int flags)
++{
++    const int anchor = strstr(from, "/.links/") != NULL;
++    struct stat st;
++    if ((!anchor && !strstr(to, "/.links/")) || fstatat(dir, from, &st, flags) != 0)
++        return 0;
++
++    const char * mode = getenv("NIX_TEST_LINK_MODE");
++    if (anchor && st.st_nlink == 1 && mode && strcmp(mode, "gc") == 0) {
++        /* Make the race deterministic: the anchor vanishes after Nix statted it. */
++        if (unlinkat(dir, from, 0) == 0)
++            return ENOENT;
++    }
++    return st.st_nlink >= 3 ? EMLINK : 0;
++}
++
++int link(const char * from, const char * to)
++{
++    int error = link_error(AT_FDCWD, from, to, AT_SYMLINK_NOFOLLOW);
++    if (error) {
++        errno = error;
++        return -1;
++    }
++    int (*real_link)(const char *, const char *) = dlsym(RTLD_NEXT, "link");
++    return real_link(from, to);
++}
++
++int linkat(int from_dir, const char * from, int to_dir, const char * to, int flags)
++{
++    int error = link_error(from_dir, from, to, flags & AT_SYMLINK_FOLLOW ? 0 : AT_SYMLINK_NOFOLLOW);
++    if (error) {
++        errno = error;
++        return -1;
++    }
++    int (*real_linkat)(int, const char *, int, const char *, int) = dlsym(RTLD_NEXT, "linkat");
++    return real_linkat(from_dir, from, to_dir, to, flags);
++}
++
++int rename(const char * from, const char * to)
++{
++    const char * mode = getenv("NIX_TEST_LINK_MODE");
++    struct stat st;
++    static int dropped_tmp = 0;
++    if (mode && strcmp(mode, "gc-tmp") == 0 && !dropped_tmp && strstr(from, "/.tmp-link-")
++        && unlink(from) == 0) {
++        dropped_tmp = 1;
++        errno = ENOENT;
++        return -1;
++    }
++    if (mode && strcmp(mode, "rename") == 0 && strstr(from, "/.tmp-link-") && lstat(from, &st) == 0
++        && st.st_nlink >= 3) {
++        errno = EMLINK;
++        return -1;
++    }
++    int (*real_rename)(const char *, const char *) = dlsym(RTLD_NEXT, "rename");
++    return real_rename(from, to);
++}
+diff --git a/tests/functional/optimise-link-overflow.sh b/tests/functional/optimise-link-overflow.sh
+--- /dev/null
++++ b/tests/functional/optimise-link-overflow.sh
+@@ -0,0 +1,153 @@
++#!/usr/bin/env bash
++
++source common.sh
++TODO_NixOS
++needLocalStore 'hard-link fault injection requires a local store'
++clearStore
++
++interposer="$_NIX_TEST_BUILD_DIR/liboptimise-link-limit.so"
++test -r "$interposer"
++links="$NIX_STORE_DIR/.links"
++log="$TEST_ROOT/optimise.log"
++
++add() {
++    local input="$TEST_ROOT/$1" content="$3"
++    mkdir -p "$input"
++    printf '%s\n' "$content" > "$input/data"
++    : > "$input/empty"
++    LD_PRELOAD="$interposer" nix-store --add "$input" --option auto-optimise-store "$2" 2>> "$log"
++}
++
++optimise() {
++    LD_PRELOAD="$interposer" nix-store --optimise > "$log" 2>&1
++}
++
++assert_no_saturation_log() {
++    if grep -E 'has maximum number of links|maximum number of links reached' "$log"; then
++        return 1
++    fi
++}
++
++p1=$(add auto-1 true payload)
++p2=$(add auto-2 true payload)
++p3=$(add auto-3 true payload)
++for file in data empty; do
++    hash=$(nix-hash --type sha256 --base32 "$p1/$file")
++    [[ "$p1/$file" -ef "$links/$hash" && "$p2/$file" -ef "$links/$hash" ]]
++    [[ "$p3/$file" -ef "$links/$hash.1" && ! "$p3/$file" -ef "$links/$hash" ]]
++done
++assert_no_saturation_log
++nix-store --verify --check-contents
++
++echo 'verified automatic rollover for non-empty and empty files'
++
++mkdir -p "$NIX_STATE_DIR/gcroots"
++ln -s "$p1" "$NIX_STATE_DIR/gcroots/base-1"
++ln -s "$p2" "$NIX_STATE_DIR/gcroots/base-2"
++nix-store --gc
++test ! -e "$p3"
++for file in data empty; do
++    hash=$(nix-hash --type sha256 --base32 "$p1/$file")
++    [[ -e "$links/$hash" && ! -e "$links/$hash.1" ]]
++done
++
++p4=$(add manual-1 false payload)
++p5=$(add manual-2 false payload)
++optimise
++for file in data empty; do
++    hash=$(nix-hash --type sha256 --base32 "$p1/$file")
++    [[ "$p4/$file" -ef "$links/$hash.1" && "$p5/$file" -ef "$links/$hash.1" ]]
++    [[ "$p1/$file" -ef "$links/$hash" && "$p2/$file" -ef "$links/$hash" ]]
++done
++optimise
++grep -F 'freed by hard-linking 0 files' "$log"
++assert_no_saturation_log
++nix-store --verify --check-contents
++
++echo 'verified manual rollover and idempotence'
++
++rm "$NIX_STATE_DIR/gcroots/base-2"
++nix-store --gc
++p6=$(add reuse-base true payload)
++for file in data empty; do
++    hash=$(nix-hash --type sha256 --base32 "$p1/$file")
++    [[ "$p6/$file" -ef "$links/$hash" && ! -e "$links/$hash.1" ]]
++done
++
++hash=$(nix-hash --type sha256 --base32 "$p1/data")
++printf 'corrupt\n' > "$links/$hash.1"
++cp "$p1/data" "$links/$hash.1023"
++for generation in 0 01 bad 1024; do
++    cp "$p1/data" "$links/$hash.$generation"
++done
++verifyLog=$(expectStderr 1 nix-store --verify --check-contents)
++grep -F "link \"$links/$hash.1\" was modified" <<< "$verifyLog"
++for generation in 0 01 bad 1024; do
++    grep -F "invalid optimisation link name \"$links/$hash.$generation\"" <<< "$verifyLog"
++done
++nix-store --verify --check-contents --repair
++for generation in 1 0 01 bad 1024; do
++    test ! -e "$links/$hash.$generation"
++done
++test -f "$links/$hash.1023"
++nix-store --verify --check-contents
++
++echo 'verified overflow anchor validation, repair, GC and base reuse'
++
++r1=$(add rename-1 true rename-payload)
++r2=$(NIX_TEST_LINK_MODE=rename add rename-2 true rename-payload)
++hash=$(nix-hash --type sha256 --base32 "$r1/data")
++[[ "$r1/data" -ef "$links/$hash" && "$r2/data" -ef "$links/$hash.1" ]]
++test "$(stat -c %h "$links/$hash")" = 2
++test -z "$(find "$NIX_STORE_DIR" -maxdepth 1 -name '.tmp-link-*' -print)"
++
++# Simulate GC deleting an orphaned anchor between stat and link.
++printf 'race-payload\n' > "$TEST_ROOT/race-data"
++hash=$(nix-hash --type sha256 --base32 "$TEST_ROOT/race-data")
++cp "$TEST_ROOT/race-data" "$links/$hash"
++race=$(NIX_TEST_LINK_MODE=gc add race true race-payload)
++[[ "$race/data" -ef "$links/$hash" && ! -e "$links/$hash.1" ]]
++
++# Simulate GC deleting .tmp-link-* between link creation and rename.
++raceTmp=$(NIX_TEST_LINK_MODE=gc-tmp add race-tmp true race-payload)
++[[ "$raceTmp/data" -ef "$links/$hash" && ! -e "$links/$hash.1" ]]
++test -z "$(find "$NIX_STORE_DIR" -maxdepth 1 -name '.tmp-link-*' -print)"
++
++echo 'verified rename EMLINK cleanup and retry after anchor or temp-link disappearance'
++
++# A source inode with no anchor and no link headroom must not seed a generation.
++saturated=$(add saturated-source false saturated-source)
++hash=$(nix-hash --type sha256 --base32 "$saturated/data")
++ln "$saturated/data" "$TEST_ROOT/extra-1"
++ln "$saturated/data" "$TEST_ROOT/extra-2"
++optimise
++[[ ! -e "$links/$hash" && ! -e "$links/$hash.1" ]]
++assert_no_saturation_log
++rm "$TEST_ROOT/extra-1" "$TEST_ROOT/extra-2"
++
++# Fill every bucket with test aliases of the saturated base inode.
++for file in data empty; do
++    hash=$(nix-hash --type sha256 --base32 "$p1/$file")
++    rm -f "$links/$hash".*
++    for ((generation = 1; generation < 1024; generation++)); do
++        ln "$links/$hash" "$links/$hash.$generation"
++    done
++done
++: > "$log"
++exhausted=$(add exhausted true payload)
++test "$(grep -cF 'maximum number of links reached' "$log")" = 1
++for file in data empty; do
++    hash=$(nix-hash --type sha256 --base32 "$p1/$file")
++    [[ ! "$exhausted/$file" -ef "$links/$hash" && ! -e "$links/$hash.1024" ]]
++done
++echo 'verified saturated source and bounded generation exhaustion'
++
++# The shared test aliases must be removed before checking nlink==1 GC.
++for file in data empty; do
++    hash=$(nix-hash --type sha256 --base32 "$p1/$file")
++    rm "$links/$hash".*
++done
++
++rm "$NIX_STATE_DIR/gcroots/base-1"
++nix-store --gc
++test -z "$(find "$links" -mindepth 1 -print)"
