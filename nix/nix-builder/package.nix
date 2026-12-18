@@ -1,7 +1,10 @@
 # Nix patched to own aggregate builder cgroups and consult host admission.
 # Pair with `lib.nixBuilderSettings`; this neither installs the package nor
 # chooses budgets.
-{pkgs}: let
+{
+  pkgs,
+  nix ? pkgs.nixVersions.nix_2_34,
+}: let
   inherit (pkgs) lib;
   headerLines = lib.splitString "\n" (lib.removeSuffix "\n" (builtins.readFile ./nix-build-policy.hh));
   # Nixpkgs packages Nix as separate libraries and a CLI. Patch the shared
@@ -24,5 +27,5 @@
 in
   # The patches target the 2.34 source API. Point releases flow through; one
   # that conflicts fails patchPhase. A new minor series needs a rebase.
-  assert lib.assertMsg (lib.versions.majorMinor pkgs.nix.version == "2.34") "Rebase the AMC Nix builder patches before changing the Nix minor series.";
-    pkgs.nix.appendPatches [headerPatch hostHeaderPatch ./nix-builder-cgroups.patch ./nix-builder-admission.patch ./nix-host-admission.patch ./nix-drain-continuations.patch ./nix-worker-operations.patch ./nix-overflow-capacity.patch]
+  assert lib.assertMsg (lib.versions.majorMinor nix.version == "2.34") "Rebase the AMC Nix builder patches before changing the Nix minor series.";
+    nix.appendPatches [headerPatch hostHeaderPatch ./nix-builder-cgroups.patch ./nix-builder-admission.patch ./nix-host-admission.patch ./nix-drain-continuations.patch ./nix-worker-operations.patch ./nix-overflow-capacity.patch ./nix-optimise-link-overflow.patch]
