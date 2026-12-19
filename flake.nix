@@ -173,22 +173,23 @@
           '';
         # The header tests run here; the patched Nix is only evaluated, its
         # build is the consumer's gate.
-        execution-policy = assert import ./nix/test-execution-policy.nix;
-        assert (pkgs.extend self.overlays.nix-admission).nix-admission.drvPath != "";
-          pkgs.runCommand "amc-execution-policy"
-          {
-            buildInputs = [pkgs.nlohmann_json];
-            nativeBuildInputs = [pkgs.stdenv.cc];
-          }
-          ''
-            for test in policy host-admission; do
-              c++ -std=c++20 -Wall -Wextra -Werror -I ${./nix/nix-builder} \
-                ${./nix/nix-builder}/$test.cc -o $test
-            done
-            ./policy "$PWD/slot"
-            ./host-admission
-            touch $out
-          '';
+        execution-policy =
+          assert import ./nix/test-execution-policy.nix;
+          assert (pkgs.extend self.overlays.nix-admission).nix-admission.drvPath != "";
+            pkgs.runCommand "amc-execution-policy"
+            {
+              buildInputs = [pkgs.nlohmann_json];
+              nativeBuildInputs = [pkgs.stdenv.cc];
+            }
+            ''
+              for test in policy host-admission; do
+                c++ -std=c++20 -Wall -Wextra -Werror -I ${./nix/nix-builder} \
+                  ${./nix/nix-builder}/$test.cc -o $test
+              done
+              ./policy "$PWD/slot"
+              ./host-admission
+              touch $out
+            '';
       }
     );
 

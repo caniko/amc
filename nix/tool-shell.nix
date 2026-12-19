@@ -9,7 +9,7 @@
   callPackage,
   lib,
   writeShellScriptBin,
-  amc ? callPackage ./package.nix { },
+  amc ? callPackage ./package.nix {},
   name ? "amc-tool-shell",
   slice ? null,
   memoryMaxBytes ? null,
@@ -24,59 +24,65 @@
   # Optional consumer command that takes over `-c` invocations entirely; it is
   # exec'd as `<hook> [hookArgs...] -c <command>` and owns containment itself.
   hook ? null,
-  hookArgs ? [ ],
+  hookArgs ? [],
   realShell ? "${bash}/bin/bash",
   runtimeMaxSec ? 1800,
   # Queueing capability advertisement for consumers (e.g. OpenCode v2 plugin).
   queue ? false,
   admissionReadyVersion ? 2,
   admissionBackpressureVersion ? 1,
-  shellAdmissionReadyVersion ? (if queue then admissionReadyVersion else 0),
-  shellAdmissionBackpressureVersion ? (if queue then admissionBackpressureVersion else 0),
-}:
-let
+  shellAdmissionReadyVersion ? (
+    if queue
+    then admissionReadyVersion
+    else 0
+  ),
+  shellAdmissionBackpressureVersion ? (
+    if queue
+    then admissionBackpressureVersion
+    else 0
+  ),
+}: let
   executionArgs = import ./execution-args.nix;
   effectiveContract =
-    if nativeContract != null then
-      nativeContract
-    else
-      {
-        inherit slice;
-        memory_max = memoryMaxBytes;
-        memory_swap_max = memorySwapMaxBytes;
-      };
+    if nativeContract != null
+    then nativeContract
+    else {
+      inherit slice;
+      memory_max = memoryMaxBytes;
+      memory_swap_max = memorySwapMaxBytes;
+    };
 in
-assert runtimeMaxSec >= 1 && runtimeMaxSec <= 86400;
-assert
-  hook != null
+  assert runtimeMaxSec >= 1 && runtimeMaxSec <= 86400;
+  assert hook
+  != null
   || admission
   || (
-    effectiveContract.slice != null
+    effectiveContract.slice
+    != null
     && effectiveContract.memory_max != null
     && effectiveContract.memory_swap_max != null
   );
-(writeShellScriptBin name ''
-  if [ "''${1:-}" = "-c" ]; then
-    ${
-      if hook != null then
-        ''exec ${hook}${lib.optionalString (hookArgs != [ ]) " ${lib.escapeShellArgs hookArgs}"} "$@"''
-      else
-        ''
+    (writeShellScriptBin name ''
+      if [ "''${1:-}" = "-c" ]; then
+        ${
+        if hook != null
+        then ''exec ${hook}${lib.optionalString (hookArgs != []) " ${lib.escapeShellArgs hookArgs}"} "$@"''
+        else ''
           exec ${amc}/bin/amc \
             ${
-              lib.escapeShellArgs (executionArgs {
-                inherit admission runtimeMaxSec;
-                contractName = contract;
-                contract = effectiveContract;
-              })
-            } -- ${realShell} "$@"
+            lib.escapeShellArgs (executionArgs {
+              inherit admission runtimeMaxSec;
+              contractName = contract;
+              contract = effectiveContract;
+            })
+          } -- ${realShell} "$@"
         ''
+      }
+      fi
+      exec ${realShell} "$@"
+    '').overrideAttrs
+    {
+      passthru = {
+        inherit shellAdmissionReadyVersion shellAdmissionBackpressureVersion;
+      };
     }
-  fi
-  exec ${realShell} "$@"
-'').overrideAttrs
-  {
-    passthru = {
-      inherit shellAdmissionReadyVersion shellAdmissionBackpressureVersion;
-    };
-  }

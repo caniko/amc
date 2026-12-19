@@ -7,8 +7,7 @@
   lib,
   pkgs,
   ...
-}:
-let
+}: let
   cfg = config.services.amc.observeUnits;
   mkObserveUnit = phase: reason: action: {
     description = "AMC memory headroom observation (${phase})";
@@ -43,14 +42,13 @@ let
       SyslogIdentifier = "amc-headroom";
     };
   };
-in
-{
+in {
   options.services.amc.observeUnits = {
     enable = lib.mkEnableOption "AMC memory headroom observation user units";
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = pkgs.callPackage ./headroom-observe.nix { };
+      default = pkgs.callPackage ./headroom-observe.nix {};
       defaultText = lib.literalExpression "pkgs.callPackage ./nix/headroom-observe.nix {}";
       description = "The amc-headroom-observe package providing amc-headroom-assess.";
     };
@@ -84,7 +82,7 @@ in
 
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = [ ];
+      default = [];
       description = "Additional allowlisted arguments appended to amc-headroom-assess.";
     };
   };
@@ -92,9 +90,9 @@ in
   config = lib.mkIf cfg.enable {
     systemd.user.services."amc-observe-enter" =
       mkObserveUnit "enter" "gamemode-start"
-        "quiescence-enter-assessment";
+      "quiescence-enter-assessment";
     systemd.user.services."amc-observe-exit" =
       mkObserveUnit "exit" "gamemode-end"
-        "quiescence-exit-assessment";
+      "quiescence-exit-assessment";
   };
 }

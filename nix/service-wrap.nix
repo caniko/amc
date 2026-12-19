@@ -10,7 +10,7 @@
   callPackage,
   lib,
   writeShellScriptBin,
-  amc ? callPackage ./package.nix { },
+  amc ? callPackage ./package.nix {},
   amcServiceExec ? null,
   name,
   program,
@@ -23,24 +23,22 @@ assert nativeContract != null || (contract != null && contract != "");
 let
   executionArgs = import ./execution-args.nix;
   admitted =
-    if nativeContract != null then
-      ''exec ${amc}/bin/amc ${
+    if nativeContract != null
+    then ''exec ${amc}/bin/amc ${
         lib.escapeShellArgs (executionArgs {
           admission = false;
           contract = nativeContract;
           inherit runtimeMaxSec;
         })
       } -- ${program} "$@"''
-    else if amcServiceExec != null then
-      ''exec ${amcServiceExec}/bin/amc-service-exec --contract ${lib.escapeShellArg contract} -- ${program} "$@"''
-    else
-      ''exec ${amc}/bin/amc admission exec --contract ${lib.escapeShellArg contract} -- ${program} "$@"'';
+    else if amcServiceExec != null
+    then ''exec ${amcServiceExec}/bin/amc-service-exec --contract ${lib.escapeShellArg contract} -- ${program} "$@"''
+    else ''exec ${amc}/bin/amc admission exec --contract ${lib.escapeShellArg contract} -- ${program} "$@"'';
 in
-writeShellScriptBin name (
-  if subcommand == null then
-    admitted
-  else
-    ''
+  writeShellScriptBin name (
+    if subcommand == null
+    then admitted
+    else ''
       for arg in "$@"; do
         if [ "$arg" = ${lib.escapeShellArg subcommand} ]; then
           ${admitted}
@@ -48,4 +46,4 @@ writeShellScriptBin name (
       done
       exec ${program} "$@"
     ''
-)
+  )
