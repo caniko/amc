@@ -510,8 +510,8 @@ fn range_matches(pagemap: &File, address: u64, bytes: u64, expected: u64) -> Res
     while pages > 0 {
         let count = pages.min((entries.len() / 8) as u64) as usize;
         pagemap.read_exact_at(&mut entries[..count * 8], offset)?;
-        if entries[..count * 8].chunks_exact(8).any(|entry| {
-            let entry = u64::from_ne_bytes(entry.try_into().expect("eight-byte pagemap entry"));
+        if entries[..count * 8].as_chunks::<8>().0.iter().any(|entry| {
+            let entry = u64::from_ne_bytes(*entry);
             entry & ((1 << 63) | (1 << 62)) != expected
         }) {
             return Ok(false);

@@ -8,7 +8,9 @@ publish = false
 
 [dependencies]
 amc-admission = { path = "../amc-admission" }
-amc-runner = { path = "../amc-runner", default-features = false, features = ["systemd"] }
+amc-runner = { path = "../amc-runner", default-features = false, features = [
+  "systemd",
+] }
 amc-telemetry = { path = "../amc-telemetry" }
 anyhow = "1"
 nix = { version = "0.30", features = ["user", "fs", "signal", "process"] }

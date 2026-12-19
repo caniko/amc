@@ -459,10 +459,8 @@ fn scan_stream(
             if let Some((hash, _)) = completion.as_mut() {
                 // Ignore PFNs/soft-dirty churn. Only residency and swap state
                 // affect whether this address space still owes page return.
-                for entry in entries[..count * 8].chunks_exact(8) {
-                    hash.update([(u64::from_ne_bytes(
-                        entry.try_into().expect("eight-byte pagemap entry"),
-                    ) >> 62) as u8]);
+                for entry in entries[..count * 8].as_chunks::<8>().0 {
+                    hash.update([(u64::from_ne_bytes(*entry) >> 62) as u8]);
                 }
                 address += count as u64 * page;
                 continue;

@@ -4,7 +4,7 @@
   callPackage,
   lib,
   writeShellApplication,
-  amc ? callPackage ./package.nix { },
+  amc ? callPackage ./package.nix {},
   name ? "amc-service-exec",
 }:
 writeShellApplication {

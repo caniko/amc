@@ -94,8 +94,24 @@ pub fn cgroup_usage(directory: &Path) -> Result<SwapUsage> {
 }
 
 pub fn return_bytes(ledger: &HostLedger) -> Result<u64> {
-    let text = fs::read_to_string("/proc/meminfo")?;
-    return_bytes_at(ledger, &text, Path::new("/sys/fs/cgroup"))
+    // /proc/meminfo reads SwapFree from atomic swap counters and SwapCached
+    // from per-CPU vmstat counters, which can briefly overshoot SwapTotal -
+    // SwapFree while swap-cache pages are freed. Retry briefly for a consistent
+    // sample without relaxing return_bytes_at's strict single-snapshot invariant.
+    let mut last_error = None;
+    for attempt in 0..5 {
+        let text = fs::read_to_string("/proc/meminfo")?;
+        match return_bytes_at(ledger, &text, Path::new("/sys/fs/cgroup")) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt + 1 < 5 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    Err(last_error.expect("at least one /proc/meminfo attempt"))
 }
 
 fn return_bytes_at(ledger: &HostLedger, text: &str, root: &Path) -> Result<u64> {

@@ -1,5 +1,6 @@
 //! Root recovery runs inside the configured finite native maintenance unit.
 use amc_admission::{
+    host::WaitReason,
     host_server::{Request, call},
     page_discovery::{self, ProcessCursor, Scan},
     recovery::{RecoveryAction, RecoveryLease, RecoveryPolicy, RecoveryTarget, TargetIdentity},
@@ -408,7 +409,7 @@ fn return_pages(socket: &Path, state: &Path, policy: RecoveryPolicy) -> Result<i
         // must revisit this range instead of dropping the return obligation.
         checkpoint(&discovery)?;
         let admitting = Instant::now();
-        let reply = call(
+        let mut reply = call(
             socket,
             &Request::AcquirePageReturn {
                 version: 1,
@@ -418,6 +419,29 @@ fn return_pages(socket: &Path, state: &Path, policy: RecoveryPolicy) -> Result<i
                 bytes,
             },
         )?;
+        // Per-CPU vmstat swap-cache counters (flushed on vm.stat_interval) or
+        // off-loop inventory replay can transiently report WaitReason::Unknown
+        // while swap slots are actively freed. Retry briefly within the
+        // campaign deadline before yielding 75/TEMPFAIL.
+        let mut unknown_retries = 0u32;
+        while !reply.granted
+            && reply.waiting == Some(WaitReason::Unknown)
+            && unknown_retries < 20
+            && Instant::now() < deadline
+        {
+            unknown_retries += 1;
+            thread::sleep(Duration::from_millis(250));
+            reply = call(
+                socket,
+                &Request::AcquirePageReturn {
+                    version: 1,
+                    pid: target.pid,
+                    start_ticks: target.start_ticks,
+                    address,
+                    bytes,
+                },
+            )?;
+        }
         admission_time += admitting.elapsed();
         if !reply.granted {
             eprintln!("page return waiting: {:?}", reply.waiting);
