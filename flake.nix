@@ -243,6 +243,7 @@
     lib.admissionBackpressureVersion = 1;
     lib.admissionProtectedPoolVersion = 1;
     lib.admissionBurstVersion = 1;
+    lib.admissionDiagnosticsVersion = 1;
     lib.admissionPreparationVersion = 2;
     lib.admissionContinuationEnvelopesVersion = 1;
     lib.admissionNamespaceRunnerVersion = 2;

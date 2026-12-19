@@ -42,6 +42,7 @@ rustPlatform.buildRustPackage {
   passthru.admissionReadyVersion = 2;
   passthru.admissionBackpressureVersion = 1;
   passthru.admissionProtectedPoolVersion = 1;
+  passthru.admissionDiagnosticsVersion = 1;
   passthru.admissionPreparationVersion = 2;
   passthru.admissionContinuationEnvelopesVersion = 1;
   passthru.admissionNamespaceRunnerVersion = 2;
