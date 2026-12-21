@@ -39,6 +39,7 @@ fn relay(port: u16, socket: &'static str) -> io::Result<()> {
 }
 
 const MODELS: Option<&str> = option_env!("WORKER_MODELS");
+const READ_ONLY_ROOT: Option<&str> = option_env!("WORKER_READ_ONLY_ROOT");
 
 fn inside(effort: &str, role: &str) -> io::Result<()> {
     relay(8317, "/run/inference.sock")?;
@@ -97,30 +98,36 @@ fn main() -> io::Result<()> {
         ));
     };
     let root = Path::new(cwd);
-    let (role, relay, grants) = match (MODELS, extra) {
+    let (role, relay, grants, allowed_root) = match (MODELS, extra) {
         (None, [])
             if env!("WORKER_EFFORTS")
                 .split(',')
                 .any(|allowed| allowed == effort) =>
         {
-            ("reviewer", "-", extra)
+            ("reviewer", "-", extra, env!("WORKER_ROOT"))
         }
         (Some(_), [role, relay, grants @ ..])
             if matches!(effort.as_str(), "medium" | "high" | "xhigh")
-                && root.parent() == Some(Path::new(env!("WORKER_ROOT")))
-                && root
-                    .file_name()
-                    .is_some_and(|s| !s.as_encoded_bytes().starts_with(b"."))
-                && root.join(".git").symlink_metadata()?.is_dir()
                 && matches!(role.as_str(), "coordinator" | "leaf" | "reviewer")
                 && (role == "reviewer") == grants.is_empty()
                 && (role == "coordinator") == (relay != "-") =>
         {
-            (role.as_str(), relay.as_str(), grants)
+            match (role.as_str(), READ_ONLY_ROOT) {
+                ("reviewer", Some(ro_root)) => ("reviewer", "-", grants, ro_root),
+                _ if root.parent() == Some(Path::new(env!("WORKER_ROOT")))
+                    && root
+                        .file_name()
+                        .is_some_and(|s| !s.as_encoded_bytes().starts_with(b"."))
+                    && root.join(".git").symlink_metadata()?.is_dir() =>
+                {
+                    (role.as_str(), relay.as_str(), grants, env!("WORKER_ROOT"))
+                }
+                _ => return Err(refuse("unsupported worker profile")),
+            }
         }
         _ => return Err(refuse("unsupported worker profile")),
     };
-    if !root.starts_with(env!("WORKER_ROOT")) || fs::canonicalize(root)? != root {
+    if !root.starts_with(allowed_root) || fs::canonicalize(root)? != root {
         return Err(refuse("unsupported profile or checkout"));
     }
     let directory = File::open(root)?;
