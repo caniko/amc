@@ -1,4 +1,5 @@
 //! Canicode's isolated OMP launchers. Only the scoped build accepts write grants.
+mod reviewer;
 mod scope;
 use std::env;
 use std::fs::{self, File};
@@ -40,6 +41,7 @@ fn relay(port: u16, socket: &'static str) -> io::Result<()> {
 
 const MODELS: Option<&str> = option_env!("WORKER_MODELS");
 const READ_ONLY_ROOT: Option<&str> = option_env!("WORKER_READ_ONLY_ROOT");
+const WORKTREE_ROOT: Option<&str> = option_env!("WORKER_WORKTREE_ROOT");
 
 fn inside(effort: &str, role: &str) -> io::Result<()> {
     relay(8317, "/run/inference.sock")?;
@@ -112,8 +114,13 @@ fn main() -> io::Result<()> {
                 && (role == "reviewer") == grants.is_empty()
                 && (role == "coordinator") == (relay != "-") =>
         {
-            match (role.as_str(), READ_ONLY_ROOT) {
-                ("reviewer", Some(ro_root)) => ("reviewer", "-", grants, ro_root),
+            match role.as_str() {
+                "reviewer" => (
+                    "reviewer",
+                    "-",
+                    grants,
+                    READ_ONLY_ROOT.unwrap_or(env!("WORKER_ROOT")),
+                ),
                 _ if root.parent() == Some(Path::new(env!("WORKER_ROOT")))
                     && root
                         .file_name()
@@ -127,9 +134,14 @@ fn main() -> io::Result<()> {
         }
         _ => return Err(refuse("unsupported worker profile")),
     };
-    if !root.starts_with(allowed_root) || fs::canonicalize(root)? != root {
-        return Err(refuse("unsupported profile or checkout"));
-    }
+    let common = if role == "reviewer" {
+        reviewer::checkout(root, Path::new(allowed_root), WORKTREE_ROOT.map(Path::new))?
+    } else {
+        if fs::canonicalize(root)? != root {
+            return Err(refuse("unsupported profile or checkout"));
+        }
+        None
+    };
     let directory = File::open(root)?;
     let meta = directory.metadata()?;
     if !meta.is_dir() || *identity != scope::identity(&meta) {
@@ -250,7 +262,10 @@ fn main() -> io::Result<()> {
         .arg("--ro-bind")
         .arg(env::current_exe()?)
         .arg("/run/worker");
-    let _mounts = scope::checkout(&mut command, root, directory, grants, role == "leaf")?;
+    let mut mounts = scope::checkout(&mut command, root, directory, grants, role == "leaf")?;
+    if let Some((path, directory)) = common {
+        mounts.push(scope::bind(&mut command, directory, &path, false)?);
+    }
     Err(command
         .args([
             "--chdir",

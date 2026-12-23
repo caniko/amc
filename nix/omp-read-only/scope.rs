@@ -33,7 +33,12 @@ fn inspect(path: &Path, device: u64, protected: &mut Vec<PathBuf>) -> io::Result
 }
 
 // Retain the inheritable descriptors until exec. Bubblewrap consumes each fd.
-fn bind(command: &mut Command, file: File, path: &Path, writable: bool) -> io::Result<OwnedFd> {
+pub(super) fn bind(
+    command: &mut Command,
+    file: File,
+    path: &Path,
+    writable: bool,
+) -> io::Result<OwnedFd> {
     unsafe extern "C" {
         fn dup(fd: i32) -> i32;
     }

@@ -37,6 +37,8 @@ in
     # Always mount this launcher's own loader and libraries as well.
     sort -u ${launcher}/store-paths "$WORKER_CLOSURE" > mounts
     export WORKER_CLOSURE="$PWD/mounts"
+    rustc --test --edition=2021 ${./.}/main.rs -C link-arg=filter.o -o worker-tests
+    ./worker-tests
     rustc --crate-name omp_read_only --edition=2021 -O ${./.}/main.rs \
       -C link-arg=filter.o -o "$out/bin/omp-read-only"
   ''
