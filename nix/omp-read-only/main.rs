@@ -43,6 +43,23 @@ const MODELS: Option<&str> = option_env!("WORKER_MODELS");
 const READ_ONLY_ROOT: Option<&str> = option_env!("WORKER_READ_ONLY_ROOT");
 const WORKTREE_ROOT: Option<&str> = option_env!("WORKER_WORKTREE_ROOT");
 
+fn inference_socket(role: &str, effort: &str) -> io::Result<&'static str> {
+    let unsupported = || refuse("unsupported worker profile");
+    if role == "reviewer" {
+        if !matches!(effort, "low" | "medium" | "high" | "xhigh")
+            || !env!("WORKER_EFFORTS").split(',').any(|tier| tier == effort)
+        {
+            return Err(unsupported());
+        }
+        if MODELS.is_some() {
+            return option_env!("WORKER_REVIEWER_SOCKET").ok_or_else(unsupported);
+        }
+    } else if !matches!(effort, "medium" | "high" | "xhigh") {
+        return Err(unsupported());
+    }
+    Ok(env!("WORKER_SOCKET"))
+}
+
 fn inside(effort: &str, role: &str) -> io::Result<()> {
     relay(8317, "/run/inference.sock")?;
     if role == "coordinator" {
@@ -101,16 +118,9 @@ fn main() -> io::Result<()> {
     };
     let root = Path::new(cwd);
     let (role, relay, grants, allowed_root) = match (MODELS, extra) {
-        (None, [])
-            if env!("WORKER_EFFORTS")
-                .split(',')
-                .any(|allowed| allowed == effort) =>
-        {
-            ("reviewer", "-", extra, env!("WORKER_ROOT"))
-        }
+        (None, []) => ("reviewer", "-", extra, env!("WORKER_ROOT")),
         (Some(_), [role, relay, grants @ ..])
-            if matches!(effort.as_str(), "medium" | "high" | "xhigh")
-                && matches!(role.as_str(), "coordinator" | "leaf" | "reviewer")
+            if matches!(role.as_str(), "coordinator" | "leaf" | "reviewer")
                 && (role == "reviewer") == grants.is_empty()
                 && (role == "coordinator") == (relay != "-") =>
         {
@@ -134,6 +144,7 @@ fn main() -> io::Result<()> {
         }
         _ => return Err(refuse("unsupported worker profile")),
     };
+    let listener = inference_socket(role, effort)?;
     let common = if role == "reviewer" {
         reviewer::checkout(root, Path::new(allowed_root), WORKTREE_ROOT.map(Path::new))?
     } else {
@@ -147,7 +158,7 @@ fn main() -> io::Result<()> {
     if !meta.is_dir() || *identity != scope::identity(&meta) {
         return Err(refuse("checkout changed after admission"));
     }
-    let socket = Path::new(env!("WORKER_SOCKET"));
+    let socket = Path::new(listener);
     let info = socket.symlink_metadata()?;
     if !info.file_type().is_socket()
         || info.uid() != fs::metadata("/proc/self")?.uid()
@@ -187,7 +198,7 @@ fn main() -> io::Result<()> {
         "GIT_OPTIONAL_LOCKS",
         "0",
         "--ro-bind",
-        env!("WORKER_SOCKET"),
+        listener,
         "/run/inference.sock",
         "--setenv",
         "PI_CONFIG_FILES",
@@ -278,4 +289,31 @@ fn main() -> io::Result<()> {
             role,
         ])
         .exec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reviewer_grants_do_not_extend_writable_profiles() {
+        for effort in ["off", "auto", "low", "medium", "high", "xhigh", "max", ""] {
+            let reviewer = inference_socket("reviewer", effort).ok();
+            let granted = env!("WORKER_EFFORTS").split(',').any(|tier| tier == effort)
+                && matches!(effort, "low" | "medium" | "high" | "xhigh");
+            let socket = if MODELS.is_some() {
+                option_env!("WORKER_REVIEWER_SOCKET")
+            } else {
+                Some(env!("WORKER_SOCKET"))
+            };
+            assert_eq!(reviewer, socket.filter(|_| granted), "{effort}");
+            for role in ["coordinator", "leaf"] {
+                assert_eq!(
+                    inference_socket(role, effort).ok(),
+                    matches!(effort, "medium" | "high" | "xhigh").then_some(env!("WORKER_SOCKET")),
+                    "{role}: {effort}"
+                );
+            }
+        }
+    }
 }
