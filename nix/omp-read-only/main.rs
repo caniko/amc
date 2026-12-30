@@ -12,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 fn refuse(reason: &str) -> Error {
@@ -152,9 +152,170 @@ fn admitted_request(body: &Value, effort: &str) -> bool {
         })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SuppliedObservation {
+    model: String,
+    effort: String,
+    packet_sha256: String,
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, val) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(val);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+fn is_omp_system_reminder(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("<system-reminder>\nToday: ") else {
+        return false;
+    };
+    let Some((date, tail)) = rest.split_once("; current working directory: '/work'. Do not repeat this information in your reply.\n</system-reminder>") else {
+        return false;
+    };
+    if !tail.is_empty() {
+        return false;
+    }
+    let bytes = date.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && [0, 1, 2, 3, 5, 6, 8, 9]
+            .iter()
+            .all(|&i| bytes[i].is_ascii_digit())
+}
+
+fn extract_supplied_packet(body: &Value) -> Option<&str> {
+    let items = body.get("input")?.as_array()?;
+    let mut texts = Vec::new();
+    for item in items {
+        match item.get("role").and_then(Value::as_str) {
+            Some("developer") => continue,
+            Some("user") => {}
+            _ => return None,
+        }
+        match item.get("content") {
+            Some(Value::String(s)) => texts.push(s.as_str()),
+            Some(Value::Array(parts)) => {
+                for part in parts {
+                    if part.get("type").and_then(Value::as_str) != Some("input_text") {
+                        return None;
+                    }
+                    texts.push(part.get("text").and_then(Value::as_str)?);
+                }
+            }
+            _ => return None,
+        }
+    }
+    match texts.as_slice() {
+        [single] => Some(*single),
+        [prefix, packet] if is_omp_system_reminder(prefix) => Some(*packet),
+        _ => None,
+    }
+}
+
+fn attach_supplied_observation(result: &mut Value, obs: Option<SuppliedObservation>) {
+    let Some(obs) = obs else {
+        return;
+    };
+    if !matches!(
+        result.get("stopReason").and_then(Value::as_str),
+        Some("end_turn" | "completed")
+    ) {
+        return;
+    }
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert(
+            "_meta".into(),
+            json!({
+                "canicode": {
+                    "observedTarget": {
+                        "version": 1,
+                        "providerInstanceId": "ohmypi",
+                        "driverKind": "ohmypi",
+                        "model": obs.model,
+                        "effort": obs.effort,
+                    },
+                    "executedModel": obs.model,
+                    "executedEffort": obs.effort,
+                    "capturedPacketSha256": obs.packet_sha256,
+                }
+            }),
+        );
+    }
+}
+
 // Only relay a single length-delimited request. Rebuild the HTTP envelope so
 // no unchecked headers, extra requests or alternate framing reach the socket.
-fn supplied_request(mut local: TcpStream, effort: &str) -> io::Result<()> {
+fn supplied_request(
+    mut local: TcpStream,
+    effort: &str,
+    observed: &Mutex<Option<SuppliedObservation>>,
+) -> io::Result<()> {
     let invalid = || refuse("invalid supplied-only inference request");
     let mut input = BufReader::new(&local);
     let mut headers = input.by_ref().take(64 * 1024).lines();
@@ -188,13 +349,53 @@ fn supplied_request(mut local: TcpStream, effort: &str) -> io::Result<()> {
     if !admitted_request(&body, effort) {
         return Err(invalid());
     }
+    let packet_sha256 = extract_supplied_packet(&body).map(|text| sha256_hex(text.as_bytes()));
     let mut upstream = UnixStream::connect("/run/inference.sock")?;
     write!(
         upstream,
         "{POST}\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
     )?;
     upstream.write_all(&bytes)?;
-    io::copy(&mut upstream, &mut local)?;
+    let mut upstream_reader = BufReader::new(upstream);
+    let mut status_line = Vec::new();
+    let status_read = upstream_reader
+        .by_ref()
+        .take(8 * 1024)
+        .read_until(b'\n', &mut status_line)?;
+    if status_read == 0 || !status_line.ends_with(b"\n") {
+        return Err(invalid());
+    }
+    let status_ok = (status_line.starts_with(b"HTTP/1.1 ") || status_line.starts_with(b"HTTP/1.0 "))
+        && status_line
+            .split(|b| matches!(b, b' ' | b'\r' | b'\n'))
+            .nth(1)
+            == Some(b"200");
+    {
+        let mut slot = observed.lock().unwrap_or_else(|e| e.into_inner());
+        if status_ok {
+            if let Some(packet_sha256) = packet_sha256 {
+                let obs = SuppliedObservation {
+                    model: env!("WORKER_MODEL").to_owned(),
+                    effort: effort.to_owned(),
+                    packet_sha256,
+                };
+                match slot.as_ref() {
+                    None => *slot = Some(obs),
+                    Some(prev) if prev == &obs => {}
+                    Some(_) => *slot = None,
+                }
+            } else {
+                *slot = None;
+            }
+        } else {
+            *slot = None;
+        }
+    }
+    local.write_all(&status_line)?;
+    if let Err(err) = io::copy(&mut upstream_reader, &mut local) {
+        *observed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -273,7 +474,10 @@ fn acp_frames(
     Ok(())
 }
 
-fn supplied_acp(omp: &mut Command) -> io::Result<std::process::ExitStatus> {
+fn supplied_acp(
+    omp: &mut Command,
+    observed: Arc<Mutex<Option<SuppliedObservation>>>,
+) -> io::Result<std::process::ExitStatus> {
     let mut child = omp.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let mut stdin = child.stdin.take().unwrap();
     let session = Arc::new(OnceLock::<String>::new());
@@ -312,6 +516,9 @@ fn supplied_acp(omp: &mut Command) -> io::Result<std::process::ExitStatus> {
                         .set(id.to_owned())
                         .map_err(|_| refuse("unexpected second ACP session"))?;
                     *result = json!({"sessionId":id});
+                } else if result.get("stopReason").is_some() {
+                    let obs = observed.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    attach_supplied_observation(result, obs);
                 }
             }
             writeln!(stdout, "{message}")
@@ -321,12 +528,14 @@ fn supplied_acp(omp: &mut Command) -> io::Result<std::process::ExitStatus> {
 }
 
 fn inside(effort: &str, role: &str) -> io::Result<()> {
+    let observed = Arc::new(Mutex::new(None));
     if role == SUPPLIED {
         let listener = TcpListener::bind(("127.0.0.1", 8317))?;
         let effort = effort.to_owned();
+        let observed = Arc::clone(&observed);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                if let Err(error) = supplied_request(stream, &effort) {
+                if let Err(error) = supplied_request(stream, &effort, &observed) {
                     eprintln!("supplied-only inference: {error}");
                     std::process::exit(1);
                 }
@@ -348,7 +557,7 @@ fn inside(effort: &str, role: &str) -> io::Result<()> {
     }
     let mut omp = omp_command(effort, role);
     let status = if role == SUPPLIED {
-        supplied_acp(&mut omp)?
+        supplied_acp(&mut omp, observed)?
     } else {
         omp.status()?
     };
@@ -396,6 +605,12 @@ fn main() -> io::Result<()> {
                 {
                     (role.as_str(), relay.as_str(), grants, env!("WORKER_ROOT"))
                 }
+                "leaf"
+                    if WORKTREE_ROOT
+                        .is_some_and(|wt| root != Path::new(wt) && root.starts_with(wt)) =>
+                {
+                    (role.as_str(), relay.as_str(), grants, env!("WORKER_ROOT"))
+                }
                 _ => return Err(refuse("unsupported worker profile")),
             }
         }
@@ -403,6 +618,25 @@ fn main() -> io::Result<()> {
     };
     let common = if role == "reviewer" {
         reviewer::checkout(root, Path::new(allowed_root), WORKTREE_ROOT.map(Path::new))?
+    } else if role == "leaf"
+        && WORKTREE_ROOT.is_some_and(|wt| root != Path::new(wt) && root.starts_with(wt))
+    {
+        let Some((common, dir)) =
+            reviewer::checkout(root, Path::new(allowed_root), WORKTREE_ROOT.map(Path::new))?
+        else {
+            return Err(refuse("expected a linked worktree"));
+        };
+        let repo_root = common
+            .parent()
+            .ok_or_else(|| refuse("unregistered Git worktree"))?;
+        if repo_root.parent() != Some(Path::new(env!("WORKER_ROOT")))
+            || !repo_root
+                .file_name()
+                .is_some_and(|s| !s.as_encoded_bytes().starts_with(b"."))
+        {
+            return Err(refuse("Git admin directory outside scoped root"));
+        }
+        Some((common, dir))
     } else {
         if fs::canonicalize(root)? != root {
             return Err(refuse("unsupported profile or checkout"));
@@ -785,5 +1019,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn supplied_observation_hashes_packet_and_gates_meta_on_end_turn() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let reminder = "<system-reminder>\nToday: 2026-12-30; current working directory: '/work'. Do not repeat this information in your reply.\n</system-reminder>";
+        let body = json!({
+            "model": "gpt-6.3-astra",
+            "reasoning": { "effort": "xhigh" },
+            "input": [
+                { "role": "developer", "content": "sys" },
+                { "role": "user", "content": [
+                    { "type": "input_text", "text": reminder },
+                    { "type": "input_text", "text": "Review diff\n+1" }
+                ] }
+            ]
+        });
+        assert_eq!(extract_supplied_packet(&body), Some("Review diff\n+1"));
+
+        let mut no_obs = json!({ "stopReason": "end_turn" });
+        attach_supplied_observation(&mut no_obs, None);
+        assert!(no_obs.get("_meta").is_none());
+
+        let obs = SuppliedObservation {
+            model: ASTRA.to_owned(),
+            effort: "xhigh".to_owned(),
+            packet_sha256: sha256_hex(b"Review diff\n+1"),
+        };
+        let mut cancelled = json!({ "stopReason": "cancelled" });
+        attach_supplied_observation(&mut cancelled, Some(obs.clone()));
+        assert!(cancelled.get("_meta").is_none());
+
+        let mut done = json!({ "stopReason": "end_turn" });
+        attach_supplied_observation(&mut done, Some(obs));
+        assert_eq!(done["_meta"]["canicode"]["executedModel"], ASTRA);
+        assert_eq!(done["_meta"]["canicode"]["executedEffort"], "xhigh");
+        assert_eq!(
+            done["_meta"]["canicode"]["capturedPacketSha256"],
+            sha256_hex(b"Review diff\n+1")
+        );
+        assert_eq!(
+            done["_meta"]["canicode"]["observedTarget"]["providerInstanceId"],
+            "ohmypi"
+        );
     }
 }
