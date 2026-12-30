@@ -6,7 +6,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -435,8 +435,7 @@ fn main() -> io::Result<()> {
     launch(command, cwd, effort, role)
 }
 
-fn sandbox(role: &str, effort: &str, supplied: bool) -> io::Result<(Command, OwnedFd)> {
-    let socket = Path::new(inference_socket(role, effort)?);
+fn open_listener(socket: &Path) -> io::Result<File> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
@@ -450,10 +449,16 @@ fn sandbox(role: &str, effort: &str, supplied: bool) -> io::Result<(Command, Own
     {
         return Err(refuse("invalid inference listener"));
     }
-    if supplied {
-        // A stale filesystem socket is not a reviewer listener.
-        UnixStream::connect(socket)?;
+    if MODELS.is_some() {
+        // A stale socket passes the metadata checks. Probe the inode we bind,
+        // not a replacement that may have appeared at the configured path.
+        UnixStream::connect(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
     }
+    Ok(file)
+}
+
+fn sandbox(role: &str, effort: &str, supplied: bool) -> io::Result<(Command, OwnedFd)> {
+    let file = open_listener(Path::new(inference_socket(role, effort)?))?;
     let mut command = Command::new(env!("WORKER_BWRAP"));
     command.env_clear().args([
         "--unshare-all",
@@ -617,6 +622,31 @@ fn launch(mut command: Command, cwd: &str, effort: &str, role: &str) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_listener_must_accept_connections() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        if MODELS.is_none() {
+            return;
+        }
+        let path = env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("worker-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let file = open_listener(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (mut probe, _) = listener.accept().unwrap();
+        assert_eq!(probe.read(&mut [0]).unwrap(), 0);
+        assert_eq!(file.metadata().unwrap().ino(), path.metadata().unwrap().ino());
+        drop(listener);
+        let error = open_listener(&path).unwrap_err();
+        fs::remove_file(path).unwrap();
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+    }
 
     #[test]
     fn supplied_only_is_versioned_scoped_and_has_no_checkout_arguments() {
